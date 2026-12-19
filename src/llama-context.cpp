@@ -241,7 +241,8 @@ llama_context::llama_context(
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
-    cparams.ctx_other = nullptr;
+    cparams.ctx_other        = nullptr;
+    cparams.model_head_other = nullptr;
 
     // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
     ctx_parent = params.ctx_other;
@@ -284,6 +285,22 @@ llama_context::llama_context(
                                          std::to_string(hparams.n_embd_inp_enc()) + " != target " + std::to_string(n_embd_inp_enc));
             }
         }
+    }
+
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && (model.tok_embd == nullptr || model.output == nullptr)) {
+        if (params.ctx_other == nullptr) {
+            throw std::runtime_error(model.arch_name() + " MTP shared head requires ctx_other to be set");
+        }
+        const auto * model_other = llama_get_model(params.ctx_other);
+        if (model_other->hparams.n_embd != hparams.n_embd || model_other->vocab.n_tokens() != model.vocab.n_tokens()) {
+            throw std::runtime_error(model.arch_name() + " MTP shared head dimension/vocab mismatch with target model");
+        }
+        cparams.model_head_other = model_other;
+        LLAMA_LOG_INFO("%s: MTP draft sharing target %s%s via model_head_other (tok_embd=%s, output=%s)\n", __func__,
+                model.tok_embd == nullptr ? "tok_embd " : "",
+                model.output   == nullptr ? "output"    : "",
+                model_other->tok_embd ? ggml_type_name(model_other->tok_embd->type) : "null",
+                model_other->output   ? ggml_type_name(model_other->output->type)   : "null");
     }
 
     // older DFlash GGUFs for M-RoPE targets have no rope sections
@@ -503,9 +520,10 @@ llama_context::llama_context(
             backends.emplace_back(backend);
         }
 
-        // tensors of ctx_other (e.g. a shared KV cache) can be on devices that this model does not use
-        if (cparams.ctx_other) {
-            for (const auto & dev_other : llama_get_model(cparams.ctx_other)->devices) {
+        // tensors of ctx_other or model_head_other can be on devices that this model does not use
+        const llama_model * extra_dev_model = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : cparams.model_head_other;
+        if (extra_dev_model) {
+            for (const auto & dev_other : extra_dev_model->devices) {
                 const bool found = std::any_of(model.devices.begin(), model.devices.end(),
                         [&](const llama_device & dev) { return dev.dev == dev_other.dev; });
                 if (found) {

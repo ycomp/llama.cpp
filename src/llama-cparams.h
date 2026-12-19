@@ -75,6 +75,10 @@ struct llama_cparams {
 
     llama_context * ctx_other;
 
+    // non-owning pointer to target model providing shared tok_embd/output weights for standalone MTP drafts
+    // without sharing KV memory; target model must outlive this draft context (same lifetime contract as ctx_other)
+    const llama_model * model_head_other = nullptr;
+
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
 };

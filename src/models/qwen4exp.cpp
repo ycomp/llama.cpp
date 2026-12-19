@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -185,7 +186,13 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+    const char * env_share_head = std::getenv("LLAMA_MTP_SHARE_HEAD");
+    const bool share_head = (trunk_flags & TENSOR_NOT_REQUIRED) != 0 &&
+                            !ml.no_alloc &&
+                            env_share_head != nullptr && std::atoi(env_share_head) != 0;
+    const int head_flags = share_head ? (TENSOR_NOT_REQUIRED | TENSOR_SKIP) : 0;
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, head_flags);
 
     // there is no output_norm: the final hyper-connection mixer carries it
     // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
@@ -194,9 +201,13 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
 
     if (has_lm_head()) {
-        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-        if (output == NULL) {
-            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+        if (share_head) {
+            output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED | TENSOR_SKIP);
+        } else {
+            output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+            if (output == NULL) {
+                output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+            }
         }
     }
 
@@ -627,7 +638,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * tok_embd;
     if (ubatch.token) {
-        tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
+        ggml_tensor * w_tok_embd = model.tok_embd;
+        if (w_tok_embd == nullptr) {
+            const llama_model * mh = cparams.model_head_other ? cparams.model_head_other : (cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr);
+            GGML_ASSERT(mh != nullptr && "qwen4exp MTP shared head requires model_head_other");
+            w_tok_embd = mh->tok_embd;
+            GGML_ASSERT(w_tok_embd != nullptr && "target model missing tok_embd for MTP shared head");
+        }
+        tok_embd = ggml_get_rows(ctx0, w_tok_embd, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }
@@ -691,7 +709,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    ggml_tensor * w_output = model.output;
+    if (w_output == nullptr) {
+        const llama_model * mh = cparams.model_head_other ? cparams.model_head_other : (cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr);
+        GGML_ASSERT(mh != nullptr && "qwen4exp MTP shared head requires model_head_other");
+        w_output = mh->output;
+        GGML_ASSERT(w_output != nullptr && "target model missing output for MTP shared head");
+    }
+    cur = build_lora_mm(w_output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
